@@ -19,8 +19,8 @@ log = logging.getLogger(__name__)
 
 MAIN_MINUTES = MAIN_END_MIN - MAIN_START_MIN
 DAILY_COLUMNS = (
-    "open", "close", "ret_day", "rv", "log_rv", "gap", "gap_evening", "gap_morning",
-    "gap_open", "n_empty_bins", "n_bins", "is_complete",
+    "open", "close", "ret_day", "rv", "log_rv", "gap", "gap_evening", "gap_weekend",
+    "gap_morning", "gap_open", "n_empty_bins", "n_bins", "is_complete",
 )
 
 
@@ -68,7 +68,12 @@ def compute_daily(candles: pd.DataFrame, config: FeatureConfig | None = None) ->
     df["date"] = begin.dt.normalize()
     df["session"] = session_label(begin)
     df["bin"] = (minute - MAIN_START_MIN) // cfg.grid_minutes
-    df = df[begin.dt.day_of_week < 5]
+    is_weekend = begin.dt.day_of_week >= 5
+    weekend_last = (
+        df.loc[is_weekend].groupby("date")["close"].last()
+        .rename("weekend_close").rename_axis("weekend_date").reset_index()
+    )
+    df = df.loc[~is_weekend]
 
     main = df[df["session"] == "main"]
     if main.empty:
@@ -101,11 +106,22 @@ def compute_daily(candles: pd.DataFrame, config: FeatureConfig | None = None) ->
     eve_last = df[df["session"] == "evening"].groupby("date")["close"].last().reindex(daily.index)
     morn_last = df[df["session"] == "morning"].groupby("date")["close"].last().reindex(daily.index)
     c_prev = daily["close"].shift(1)
+
+    wk_close = pd.Series(np.nan, index=daily.index)
+    if not weekend_last.empty:
+        left = pd.DataFrame({"date": daily.index, "prev_day": daily.index.to_series().shift(1).to_numpy()})
+        merged = pd.merge_asof(left, weekend_last, left_on="date", right_on="weekend_date",
+                               direction="backward", allow_exact_matches=False)
+        in_gap = (merged["weekend_date"] > merged["prev_day"]).to_numpy()
+        wk_close = pd.Series(np.where(in_gap, merged["weekend_close"].to_numpy(), np.nan), index=daily.index)
+
     p1 = eve_last.shift(1).fillna(c_prev)
-    p2 = morn_last.fillna(p1)
+    pw = wk_close.fillna(p1)
+    p2 = morn_last.fillna(pw)
     daily["gap"] = np.log(daily["open"] / c_prev)
     daily["gap_evening"] = np.log(p1 / c_prev)
-    daily["gap_morning"] = np.log(p2 / p1)
+    daily["gap_weekend"] = np.log(pw / p1)
+    daily["gap_morning"] = np.log(p2 / pw)
     daily["gap_open"] = np.log(daily["open"] / p2)
     return daily.loc[:, list(DAILY_COLUMNS)]
 
